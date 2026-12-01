@@ -265,6 +265,19 @@ public class LiviActivity extends NativeActivity {
         });
     }
 
+    /** The native side reports the running projection: 0 none, 1 CarPlay, 2 Android Auto. */
+    private void projection(int kind) {
+        runOnUiThread(() -> LiviFytKeys.follow(this, kind));
+    }
+
+    /** A steering wheel key the head unit hands over as one press. */
+    void wheel(int keyCode) {
+        runOnUiThread(() -> {
+            key(keyCode, 0, 0, true, false);
+            key(keyCode, 0, 0, false, false);
+        });
+    }
+
     private float volume() {
         AudioManager audio = getSystemService(AudioManager.class);
         int max = audio == null ? 0 : audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
