@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use crate::wireless::{Phone, Service};
 
 const AA_PORT: &str = "/dev/auto_serial";
 const CP_PORT: &str = "/dev/rf_serial";
+const BT_PORT: &str = "/dev/BT_serial";
 const STOCK_AA: &str = "com.syu.carlink";
 const STOCK_CP: &str = "CarplayServer";
 const STOCK_CP_DAEMON: &str = "CarplayService";
@@ -220,6 +222,96 @@ fn hex_lines(prefix: &str, bytes: &[u8], per_line: usize) -> String {
     text
 }
 
+impl Blink {
+    fn close_iap2(&self) -> bool {
+        self.port(Kind::Carplay)
+            .is_some_and(|p| p.write("AT#SH\r\n"))
+    }
+}
+
+/// Set while LIVI holds the phone off the module for a CarPlay session. A system property, so a
+/// LIVI that was killed meanwhile still knows to give the phone back.
+const DROPPED: &str = "sys.livi.fyt_dropped";
+/// The projection the stock apps were last told about, as `sys.carlink.type` counts it. It starts
+/// unknown, so the first report also clears what an earlier run may have left.
+static TOLD: AtomicU8 = AtomicU8::new(u8::MAX);
+
+fn root(script: &str) -> bool {
+    Command::new("su")
+        .args(["-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Connects the phone to the module again (`AT-CC`, as com.syu.ms sends it on
+/// `/dev/BT_serial`) if LIVI dropped it, as a script for root.
+fn give_back() -> String {
+    format!(
+        "[ \"$(getprop {DROPPED})\" = 1 ] && setprop {DROPPED} 0 && printf \"AT-CC\\r\\n\" > {BT_PORT}"
+    )
+}
+
+/// Drops the phone from the module (`AT-CD`), like the stock Car Link does once CarPlay is on
+/// Wi-Fi: its hands-free link would otherwise keep calls on the module.
+fn take_phone() -> bool {
+    let taken = root(&format!(
+        "[ -e {BT_PORT} ] && printf \"AT-CD\\r\\n\" > {BT_PORT} && setprop {DROPPED} 1"
+    ));
+    if taken {
+        println!("[blink] the phone is off the module while CarPlay runs");
+    } else {
+        eprintln!("[blink] AT-CD did not reach {BT_PORT}");
+    }
+    taken
+}
+
+/// Leaves a root shell behind that hands the wheel keys and the phone back to the stock apps
+/// when this process goes, also when it is killed from the recent apps.
+fn watch_exit() {
+    let body = format!(
+        "while [ -d /proc/{} ]; do sleep 2; done; setprop sys.carlink.type 0; {}",
+        std::process::id(),
+        give_back()
+    );
+    if !root(&format!(
+        "nohup sh -c '{body}' </dev/null >/dev/null 2>&1 &"
+    )) {
+        eprintln!("[blink] nothing gives the phone back if LIVI is killed");
+    }
+}
+
+/// Tells the stock apps which projection runs, the way the stock Car Link does through
+/// `sys.carlink.type` (0 none, 1 CarPlay, 2 Android Auto), and gives the phone back to the
+/// module once a CarPlay session it was dropped for has ended. Returns at once; one thread
+/// applies the reports in order.
+pub fn projection(kind: u8) {
+    static WORKER: std::sync::OnceLock<Mutex<Sender<u8>>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<u8>();
+        std::thread::spawn(move || {
+            watch_exit();
+            while let Ok(kind) = rx.recv() {
+                tell(kind);
+            }
+        });
+        Mutex::new(tx)
+    });
+    let _ = worker.lock().unwrap_or_else(|e| e.into_inner()).send(kind);
+}
+
+fn tell(kind: u8) {
+    if TOLD.swap(kind, Ordering::Relaxed) == kind {
+        return;
+    }
+    root(&format!("setprop sys.carlink.type {kind}"));
+    if kind != 1 && root(&give_back()) {
+        println!("[blink] the phone is back on the module");
+    }
+}
+
 impl Chip for Blink {
     fn send(&self, to: Kind, bytes: &[u8]) -> bool {
         let text = match to {
@@ -240,14 +332,15 @@ impl Chip for Blink {
     }
 
     fn drop_phone(&self) -> bool {
-        self.port(Kind::Carplay)
-            .is_some_and(|p| p.write("AT#SH\r\n"))
+        let closed = self.close_iap2();
+        take_phone();
+        closed
     }
 
     fn ended(&self, kind: Kind) {
         if kind == Kind::Carplay {
             *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.drop_phone();
+            self.close_iap2();
         }
     }
 }
